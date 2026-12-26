@@ -91,11 +91,11 @@ def load_alzheimer_model() -> tuple[AlzheimerModel, str | None]:
     return model, loaded_from
 
 
-def get_active_clinical_df() -> pd.DataFrame | None:
+def get_active_clinical_df() -> tuple[pd.DataFrame | None, str]:
     """Retrieve uploaded clinical_df from session_state, or fall back to local synthetic demo CSV."""
     df = st.session_state.get("clinical_df")
     if df is not None and not df.empty:
-        return df
+        return df, "session_state (uploaded/local)"
 
     for fallback_csv in [
         PROJECT_ROOT / "data" / "synthetic_demo" / "synthetic_clinical.csv",
@@ -104,8 +104,8 @@ def get_active_clinical_df() -> pd.DataFrame | None:
         if fallback_csv.exists():
             loaded = pd.read_csv(fallback_csv)
             st.session_state["clinical_df"] = loaded
-            return loaded
-    return None
+            return loaded, str(fallback_csv.relative_to(PROJECT_ROOT))
+    return None, "none"
 
 
 def build_patient_tensors(
@@ -170,14 +170,11 @@ def _normalize_logits_to_probs(logits: torch.Tensor, num_visits: int) -> np.ndar
     """Return probability array of shape (T, 3) regardless of whether logits are (1, T, 3) or (1, 3)."""
     probs = torch.softmax(logits, dim=-1).detach().cpu().numpy()
     if probs.ndim == 3:
-        # Shape (B, T, 3) -> take batch 0 -> (T_out, 3)
         p = probs[0]
         if p.shape[0] == num_visits:
             return p
-        # If single-step output (1, 3), broadcast/repeat cleanly across visits
         return np.repeat(p[:1], num_visits, axis=0)
-    elif probs.ndim == 2:
-        # Shape (B, 3) -> repeat across num_visits
+    if probs.ndim == 2:
         return np.repeat(probs[:1], num_visits, axis=0)
     return np.full((num_visits, 3), 1.0 / 3.0, dtype=np.float32)
 
@@ -189,8 +186,9 @@ def compute_3d_gradcam_and_attribution(
     prog_mask: torch.Tensor,
     visit_idx: int,
     target_class_idx: int,
+    run_shap: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, float, np.ndarray, str]:
-    """Run live forward + backward pass for 3D Grad-CAM and SHAP/gradient attribution."""
+    """Run live forward + backward pass for 3D Grad-CAM and optional SHAP attribution."""
     model.eval()
     model.zero_grad(set_to_none=True)
 
@@ -249,7 +247,7 @@ def compute_3d_gradcam_and_attribution(
     else:
         cam_np = np.zeros(TARGET_SHAPE, dtype=np.float32)
 
-    attr_method = "Gradient × Input Attribution"
+    attr_method = "Gradient × Input Attribution (cached per visit/class)"
     if clin_in.grad is not None:
         attr_vals = (
             clin_in.grad[0, safe_visit_idx] * clin_in[0, safe_visit_idx]
@@ -257,50 +255,51 @@ def compute_3d_gradcam_and_attribution(
     else:
         attr_vals = np.zeros(len(CLINICAL_SPEC), dtype=np.float32)
 
-    try:
-        import shap
+    if run_shap:
+        try:
+            import shap
 
-        with torch.no_grad():
-            zero_mri = torch.zeros(
-                (1, 1, *TARGET_SHAPE), dtype=torch.float32, device=mri_seq.device
-            )
-            mri_emb_single = model.mri_encoder(zero_mri).unsqueeze(1)
-            mri_emb_seq = mri_emb_single.expand(1, num_visits, -1)
-
-            def predict_fn(x_batch: np.ndarray) -> np.ndarray:
-                m_samples = x_batch.shape[0]
-                seq_rep = clin_seq.repeat(m_samples, 1, 1)
-                seq_rep[:, safe_visit_idx, :] = torch.tensor(
-                    x_batch, dtype=torch.float32
+            with torch.no_grad():
+                zero_mri = torch.zeros(
+                    (1, 1, *TARGET_SHAPE), dtype=torch.float32, device=mri_seq.device
                 )
-                mri_rep = mri_emb_seq.repeat(m_samples, 1, 1)
-                clin_emb = model.clinical_encoder(seq_rep)
-                fused = model.cross_attention(mri_rep, clin_emb)
-                pad_rep = torch.ones((m_samples, num_visits), dtype=torch.bool)
-                temp_out = model.temporal_transformer(fused, mask=pad_rep)
-                logits = model.diagnosis_head(temp_out)
-                if logits.ndim == 3:
-                    step_idx = min(safe_visit_idx, logits.shape[1] - 1)
-                    step_logits = logits[:, step_idx, :]
-                else:
-                    step_logits = logits
-                return torch.softmax(step_logits, dim=-1).numpy()
+                mri_emb_single = model.mri_encoder(zero_mri).unsqueeze(1)
+                mri_emb_seq = mri_emb_single.expand(1, num_visits, -1)
 
-        bg = np.zeros((1, len(CLINICAL_SPEC)), dtype=np.float32)
-        explainer = shap.KernelExplainer(predict_fn, bg)
-        target_x = clin_seq[0, safe_visit_idx].detach().numpy().reshape(1, -1)
-        sv = explainer.shap_values(target_x, nsamples=64, silent=True)
-        if isinstance(sv, list):
-            attr_vals = np.asarray(sv[target_class_idx])[0]
-        else:
-            arr = np.asarray(sv)
-            if arr.ndim == 3:
-                attr_vals = arr[0, :, target_class_idx]
+                def predict_fn(x_batch: np.ndarray) -> np.ndarray:
+                    m_samples = x_batch.shape[0]
+                    seq_rep = clin_seq.repeat(m_samples, 1, 1)
+                    seq_rep[:, safe_visit_idx, :] = torch.tensor(
+                        x_batch, dtype=torch.float32
+                    )
+                    mri_rep = mri_emb_seq.repeat(m_samples, 1, 1)
+                    clin_emb = model.clinical_encoder(seq_rep)
+                    fused = model.cross_attention(mri_rep, clin_emb)
+                    pad_rep = torch.ones((m_samples, num_visits), dtype=torch.bool)
+                    temp_out = model.temporal_transformer(fused, mask=pad_rep)
+                    logits = model.diagnosis_head(temp_out)
+                    if logits.ndim == 3:
+                        step_idx = min(safe_visit_idx, logits.shape[1] - 1)
+                        step_logits = logits[:, step_idx, :]
+                    else:
+                        step_logits = logits
+                    return torch.softmax(step_logits, dim=-1).numpy()
+
+            bg = np.zeros((1, len(CLINICAL_SPEC)), dtype=np.float32)
+            explainer = shap.KernelExplainer(predict_fn, bg)
+            target_x = clin_seq[0, safe_visit_idx].detach().numpy().reshape(1, -1)
+            sv = explainer.shap_values(target_x, nsamples=64, silent=True)
+            if isinstance(sv, list):
+                attr_vals = np.asarray(sv[target_class_idx])[0]
             else:
-                attr_vals = arr[0]
-        attr_method = "SHAP (KernelExplainer, Cached Zero-MRI Embedding)"
-    except Exception:
-        pass
+                arr = np.asarray(sv)
+                if arr.ndim == 3:
+                    attr_vals = arr[0, :, target_class_idx]
+                else:
+                    attr_vals = arr[0]
+            attr_method = "SHAP (KernelExplainer, Cached Zero-MRI Embedding)"
+        except Exception:
+            pass
 
     return diag_probs, cam_np, prog_prob, attr_vals, attr_method
 
@@ -348,26 +347,22 @@ def render() -> None:
     st.warning("⚠️ DEMO DATA – NOT A REAL PATIENT OR CLINICAL PREDICTION.")
     st.title("Risk Prediction & Explainability (3D Grad-CAM + SHAP)")
 
-    df = get_active_clinical_df()
+    df, df_source = get_active_clinical_df()
     mri_volumes = st.session_state.get("mri_volumes", {})
     mri_display = st.session_state.get("mri_display", {})
 
     if df is None or "PTID" not in df.columns:
         st.info(
             "No patient records found yet. Open **Upload Data** in the sidebar to load "
-            "`synthetic_clinical.csv` and `.nii.gz` scans."
+            "a clinical CSV and `.nii.gz` scans."
         )
         return
 
     model, ckpt_path = load_alzheimer_model()
-    if ckpt_path:
-        st.caption(
-            f"Checkpoint: `{ckpt_path}` | Hybrid 3D CNN + 3D ViT + Bidirectional Cross-Attention + Causal Temporal Transformer"
-        )
-    else:
-        st.caption(
-            "Running live forward/backward pass with initialized model weights (no `.pth` file found in `checkpoints/`)."
-        )
+    ckpt_label = f"`{ckpt_path}`" if ckpt_path else "uninitialized weights (no `.pth` found)"
+    st.caption(
+        f"Data Source: `{df_source}` | 3D MRI Tensors in Memory: `{len(mri_volumes)}` | Checkpoint: {ckpt_label}"
+    )
 
     patients = sorted(df["PTID"].astype(str).unique().tolist())
     col_sel1, col_sel2, col_sel3 = st.columns(3)
@@ -398,11 +393,28 @@ def render() -> None:
         )
     target_class_idx = CLASS_NAMES.index(target_class_name)
 
-    diag_probs, cam_3d, prog_prob, attr_vals, attr_method = (
-        compute_3d_gradcam_and_attribution(
-            model, mri_seq, clin_seq, prog_mask, visit_idx, target_class_idx
+    cache_store = st.session_state.setdefault("rp_inference_cache", {})
+    cache_key = (selected_ptid, selected_visit, target_class_idx, ckpt_path, len(mri_volumes))
+
+    col_btn1, col_btn2 = st.columns([1, 3])
+    with col_btn1:
+        compute_shap_now = st.button("Compute SHAP (CPU)", key="rp_shap_btn")
+
+    if cache_key not in cache_store or compute_shap_now:
+        diag_probs, cam_3d, prog_prob, attr_vals, attr_method = (
+            compute_3d_gradcam_and_attribution(
+                model,
+                mri_seq,
+                clin_seq,
+                prog_mask,
+                visit_idx,
+                target_class_idx,
+                run_shap=compute_shap_now,
+            )
         )
-    )
+        cache_store[cache_key] = (diag_probs, cam_3d, prog_prob, attr_vals, attr_method)
+    else:
+        diag_probs, cam_3d, prog_prob, attr_vals, attr_method = cache_store[cache_key]
 
     visit_probs = diag_probs[visit_idx]
     pred_stage = CLASS_NAMES[int(np.argmax(visit_probs))]
@@ -430,9 +442,7 @@ def render() -> None:
     traj_df = pd.DataFrame(
         {
             "Visit": visits,
-            "3D MRI Attached": [
-                "✅ Yes" if flag else "No" for flag in has_real_mri
-            ],
+            "3D MRI Attached": ["✅ Yes" if flag else "No" for flag in has_real_mri],
             "P(CN)": np.round(diag_probs[:, 0], 4),
             "P(MCI)": np.round(diag_probs[:, 1], 4),
             "P(AD)": np.round(diag_probs[:, 2], 4),
@@ -446,9 +456,9 @@ def render() -> None:
     st.subheader(
         f"3D Grad-CAM Brain Saliency — {selected_ptid} ({selected_visit}) → {target_class_name}"
     )
-    vis_key = selected_visit.lower()
-    if (selected_ptid, vis_key) in mri_display:
-        underlay = mri_display[(selected_ptid, vis_key)]
+    vis_key = selected_visit.strip().lower()
+    if (selected_ptid.strip(), vis_key) in mri_display:
+        underlay = mri_display[(selected_ptid.strip(), vis_key)]
     else:
         underlay = np.zeros(TARGET_SHAPE, dtype=np.float32)
 

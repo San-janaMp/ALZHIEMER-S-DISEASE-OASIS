@@ -137,7 +137,10 @@ def main():
     results = evaluator.evaluate()
     evaluator.print_summary(results)
     evaluator.plot_confusion_matrix(results)
-    evaluator.plot_roc_curves(results)
+    try:
+        evaluator.plot_roc_curves(results)
+    except Exception as e:
+        logger.warning('Skipping ROC plot due to split/class edge case: %s', e)
     evaluator.plot_training_curves(history)
 
     logger.info("Training and evaluation complete!")

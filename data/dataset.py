@@ -3,23 +3,27 @@
 # =============================================================================
 # Each sample represents ONE PATIENT across all their visits, with both
 # MRI volumes and clinical features padded/masked to a fixed sequence length.
-# MRI tensors are loaded lazily from disk for memory efficiency.
+# MRI tensors are loaded lazily from disk for memory efficiency, with local
+# fallbacks for .nii / .nii.gz and OASIS-2 raw .hdr + .img/.nifti pairs.
 # =============================================================================
 
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
+import nibabel as nib
+import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset
 
 from config.config import (
     CLINICAL_FEATURES,
     DATE_COL,
-    DEVICE,
     DIAGNOSIS_COL,
     DIAGNOSIS_LABELS,
     MAX_VISITS,
@@ -38,38 +42,7 @@ class AlzheimerDataset(Dataset):
 
     Each sample is **one patient** (not one visit), containing every visit's
     MRI tensor and clinical feature vector, padded to ``max_visits``.
-
-    Returns
-    -------
-    dict with the following keys:
-
-    * ``mri``          – ``(max_visits, 1, H, W, D)`` float32 tensor
-    * ``clinical``     – ``(max_visits, num_features)`` float32 tensor
-    * ``diagnosis``    – ``(max_visits,)`` long tensor  (class indices)
-    * ``progression``  – scalar long tensor (0/1 for MCI patients, −1 otherwise)
-    * ``mask``         – ``(max_visits,)`` bool tensor (True = real visit)
-    * ``patient_id``   – str
-    * ``num_visits``   – int (actual number of visits before padding)
-
-    Parameters
-    ----------
-    clinical_df : pd.DataFrame
-        Clinical data with at least the columns specified in
-        :pydata:`config.config.CLINICAL_FEATURES` plus grouping columns
-        (``PTID``, ``VISCODE``, ``EXAMDATE``, ``DX``).
-    mri_dir : str | Path
-        Directory containing preprocessed MRI tensors saved as
-        ``{PTID}_{VISCODE}.pt`` files, each of shape ``(1, H, W, D)``.
-    max_visits : int, optional
-        Maximum number of visits to retain per patient.  Defaults to
-        :pydata:`config.config.MAX_VISITS`.
-    transform : callable, optional
-        Optional transform applied to each MRI tensor after loading.
     """
-
-    # ------------------------------------------------------------------
-    # Construction
-    # ------------------------------------------------------------------
 
     def __init__(
         self,
@@ -77,6 +50,8 @@ class AlzheimerDataset(Dataset):
         mri_dir: str | Path,
         max_visits: int = MAX_VISITS,
         transform: Any | None = None,
+        extra_mri_dirs: list[str | Path] | None = None,
+        oasis_raw_dir: str | Path | None = None,
     ) -> None:
         super().__init__()
         self.mri_dir = Path(mri_dir)
@@ -84,7 +59,25 @@ class AlzheimerDataset(Dataset):
         self.transform = transform
         self.num_features = len(CLINICAL_FEATURES)
 
-        # ---- group by patient, sort visits chronologically ----
+        project_root = Path(__file__).resolve().parent.parent
+        self.extra_mri_dirs = [
+            Path(p)
+            for p in (
+                extra_mri_dirs
+                if extra_mri_dirs is not None
+                else [
+                    project_root / "data" / "raw" / "mri_nii_gz",
+                    project_root / "data" / "raw" / "mri",
+                ]
+            )
+        ]
+        self.oasis_raw_dir = Path(
+            oasis_raw_dir
+            if oasis_raw_dir is not None
+            else project_root / "data" / "raw" / "oasis_MRI"
+        )
+        self._hdr_index: dict[tuple[str, str], Path] | None = None
+
         self.patients: list[dict[str, Any]] = []
         self._prepare_patients(clinical_df)
 
@@ -94,16 +87,8 @@ class AlzheimerDataset(Dataset):
             self.max_visits,
         )
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
-
     def _sort_visits(self, group: pd.DataFrame) -> pd.DataFrame:
-        """Sort a patient's visits chronologically.
-
-        Tries ``DATE_COL`` first; falls back to ``VISIT_TO_MONTHS`` mapping
-        of ``VISIT_COL`` if dates are unavailable or unparseable.
-        """
+        """Sort a patient's visits chronologically."""
         if DATE_COL in group.columns:
             try:
                 group = group.assign(
@@ -114,27 +99,16 @@ class AlzheimerDataset(Dataset):
             except Exception:  # noqa: BLE001
                 pass
 
-        # Fallback: use VISCODE → months mapping
         group = group.assign(
             _sort_month=group[VISIT_COL].map(VISIT_TO_MONTHS).fillna(999)
         )
         return group.sort_values("_sort_month").drop(columns=["_sort_month"])
 
     def _compute_progression_label(self, visits: pd.DataFrame) -> int:
-        """Determine MCI→AD progression label for a patient.
-
-        Returns
-        -------
-        int
-            * ``1``  if the patient starts as MCI and later converts to AD
-              within ``PROGRESSION_HORIZON_MONTHS``.
-            * ``0``  if the patient starts as MCI and does **not** convert.
-            * ``-1`` for patients whose baseline diagnosis is not MCI.
-        """
+        """Determine MCI→AD progression label for a patient."""
         diagnoses = visits[DIAGNOSIS_COL].tolist()
         viscodes = visits[VISIT_COL].tolist()
 
-        # Only applicable to patients with baseline MCI
         if len(diagnoses) == 0 or diagnoses[0] != "MCI":
             return -1
 
@@ -142,11 +116,10 @@ class AlzheimerDataset(Dataset):
             months = VISIT_TO_MONTHS.get(vc, None)
             if dx == "AD":
                 if months is not None and months <= PROGRESSION_HORIZON_MONTHS:
-                    return 1  # Converted within horizon
-                elif months is None:
-                    # Unknown timing — conservatively mark as converted
                     return 1
-        return 0  # MCI patient, no conversion within horizon
+                if months is None:
+                    return 1
+        return 0
 
     def _prepare_patients(self, df: pd.DataFrame) -> None:
         """Group the DataFrame by patient and store metadata for lazy loading."""
@@ -157,34 +130,20 @@ class AlzheimerDataset(Dataset):
                 f"Clinical DataFrame is missing required columns: {missing}"
             )
 
-        grouped = df.groupby(PATIENT_ID_COL)
-
-        for ptid, group in grouped:
-            group = self._sort_visits(group.copy())
-
-            # Truncate to max_visits (keep the first max_visits visits)
-            group = group.head(self.max_visits)
-
+        for ptid, group in df.groupby(PATIENT_ID_COL):
+            group = self._sort_visits(group.copy()).head(self.max_visits)
             num_visits = len(group)
 
-            # Extract clinical features (fill NaN with 0)
             clinical_values = (
                 group[CLINICAL_FEATURES]
                 .apply(pd.to_numeric, errors="coerce")
                 .fillna(0.0)
-                .values
-                .tolist()
+                .values.tolist()
             )
-
-            # Extract diagnosis labels (map strings → ints)
             diagnosis_values = [
                 DIAGNOSIS_LABELS.get(dx, 0) for dx in group[DIAGNOSIS_COL].tolist()
             ]
-
-            # Visit codes (for MRI filename construction)
             visit_codes = group[VISIT_COL].tolist()
-
-            # Progression label
             progression = self._compute_progression_label(group)
 
             self.patients.append(
@@ -198,107 +157,143 @@ class AlzheimerDataset(Dataset):
                 }
             )
 
+    def _build_hdr_index(self) -> dict[tuple[str, str], Path]:
+        """Index OASIS-2 raw .hdr files by (PTID, MR_TAG) once."""
+        index: dict[tuple[str, str], Path] = {}
+        if not self.oasis_raw_dir.exists():
+            return index
+
+        pat = re.compile(r"^(OAS2_\d+)_(MR\d+)$", re.IGNORECASE)
+        candidates: dict[tuple[str, str], list[Path]] = {}
+        for hdr in self.oasis_raw_dir.rglob("*.hdr"):
+            mr_dir = hdr.parent.parent if hdr.parent.name.upper() == "RAW" else hdr.parent
+            match = pat.match(mr_dir.name)
+            if not match:
+                continue
+            key = (match.group(1).upper(), match.group(2).upper())
+            candidates.setdefault(key, []).append(hdr)
+
+        for key, hdrs in candidates.items():
+            hdrs.sort(key=lambda p: p.name)
+            index[key] = hdrs[0]
+        return index
+
+    def _resolve_mri_source(self, ptid: str, viscode: str) -> tuple[Path | None, str]:
+        """Resolve .pt, .nii/.nii.gz, or OASIS-2 .hdr pair for a visit."""
+        pt_path = self.mri_dir / f"{ptid}_{viscode}.pt"
+        if pt_path.is_file():
+            return pt_path, "pt"
+
+        for folder in [self.mri_dir, *self.extra_mri_dirs]:
+            for ext in (".nii.gz", ".nii"):
+                candidate = folder / f"{ptid}_{viscode}{ext}"
+                if candidate.is_file():
+                    return candidate, "nifti"
+
+        if self._hdr_index is None:
+            self._hdr_index = self._build_hdr_index()
+
+        ptid_u = ptid.upper()
+        vc_u = viscode.upper()
+        if vc_u.startswith("MR"):
+            hdr_path = self._hdr_index.get((ptid_u, vc_u))
+            if hdr_path is not None:
+                return hdr_path, "hdr"
+        else:
+            # Fallback: match MR1/MR2/MR3 by visit position if VISCODE is bl/m15/etc.
+            for patient in self.patients:
+                if patient["ptid"].upper() == ptid_u and viscode in patient["visit_codes"]:
+                    idx = patient["visit_codes"].index(viscode) + 1
+                    hdr_path = self._hdr_index.get((ptid_u, f"MR{idx}"))
+                    if hdr_path is not None:
+                        return hdr_path, "hdr"
+                    break
+
+        return None, "missing"
+
+    def _load_volume_tensor(self, path: Path) -> torch.Tensor:
+        """Load a NIfTI or Analyze/NIfTI-pair volume into (1, H, W, D) float32."""
+        img = nib.as_closest_canonical(nib.load(str(path)))
+        vol = np.asarray(img.dataobj, dtype=np.float32)
+        if vol.ndim == 4:
+            vol = vol[..., 0]
+
+        nonzero = vol[vol > 0]
+        if nonzero.size > 0:
+            vol = (vol - float(nonzero.mean())) / (float(nonzero.std()) + 1e-8)
+        vol = np.nan_to_num(vol, nan=0.0, posinf=0.0, neginf=0.0)
+
+        tensor = torch.from_numpy(vol).unsqueeze(0).unsqueeze(0)
+        tensor = F.interpolate(
+            tensor, size=MRI_TARGET_SIZE, mode="trilinear", align_corners=False
+        )
+        return tensor.squeeze(0).contiguous().float()
+
     def _load_mri(self, ptid: str, viscode: str) -> torch.Tensor:
-        """Load a single MRI tensor from disk.
-
-        Parameters
-        ----------
-        ptid : str
-            Patient identifier.
-        viscode : str
-            Visit code (e.g. ``"bl"``, ``"m06"``).
-
-        Returns
-        -------
-        torch.Tensor
-            MRI volume of shape ``(1, H, W, D)`` or a zero tensor if the
-            file is missing.
-        """
-        filename = f"{ptid}_{viscode}.pt"
-        filepath = self.mri_dir / filename
-
-        if filepath.is_file():
+        """Load a single MRI tensor from .pt, NIfTI, or raw OASIS-2 .hdr pair."""
+        src_path, kind = self._resolve_mri_source(ptid, viscode)
+        if src_path is not None:
             try:
-                tensor = torch.load(filepath, map_location="cpu", weights_only=True)
+                if kind == "pt":
+                    tensor = torch.load(
+                        src_path, map_location="cpu", weights_only=True
+                    ).float()
+                else:
+                    tensor = self._load_volume_tensor(src_path)
+
                 if self.transform is not None:
                     tensor = self.transform(tensor)
                 return tensor.float()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "Failed to load MRI %s: %s — using zero tensor", filepath, exc
+                    "Failed to load MRI %s (%s): %s — using zero tensor",
+                    src_path,
+                    kind,
+                    exc,
                 )
 
-        # Return zero tensor when file is missing or unreadable
         return torch.zeros(1, *MRI_TARGET_SIZE, dtype=torch.float32)
 
-    # ------------------------------------------------------------------
-    # Dataset interface
-    # ------------------------------------------------------------------
-
     def __len__(self) -> int:
-        """Return the number of patients in the dataset."""
         return len(self.patients)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        """Return a single patient sample with all visits padded.
-
-        Parameters
-        ----------
-        idx : int
-            Index of the patient in the dataset.
-
-        Returns
-        -------
-        dict
-            Keys: ``mri``, ``clinical``, ``diagnosis``, ``progression``,
-            ``mask``, ``patient_id``, ``num_visits``.
-        """
         patient = self.patients[idx]
         ptid: str = patient["ptid"]
         num_visits: int = patient["num_visits"]
 
-        # ---- MRI tensors: lazily load from disk ----
         mri_list: list[torch.Tensor] = []
         mri_valid: list[bool] = []
 
         for vc in patient["visit_codes"]:
-            filepath = self.mri_dir / f"{ptid}_{vc}.pt"
-            mri_tensor = self._load_mri(ptid, vc)
-            mri_list.append(mri_tensor)
-            mri_valid.append(filepath.is_file())
+            src_path, _ = self._resolve_mri_source(ptid, vc)
+            mri_list.append(self._load_mri(ptid, vc))
+            mri_valid.append(src_path is not None)
 
-        # ---- Pad to max_visits ----
         pad_count = self.max_visits - num_visits
-
-        # MRI: pad with zero volumes
         zero_mri = torch.zeros(1, *MRI_TARGET_SIZE, dtype=torch.float32)
         for _ in range(pad_count):
             mri_list.append(zero_mri)
             mri_valid.append(False)
 
-        mri_tensor_all = torch.stack(mri_list, dim=0)  # (max_visits, 1, H, W, D)
+        mri_tensor_all = torch.stack(mri_list, dim=0)
 
-        # Clinical: pad with zeros
         clinical_tensor = torch.zeros(
             self.max_visits, self.num_features, dtype=torch.float32
         )
-        clinical_values = torch.tensor(
+        clinical_tensor[:num_visits] = torch.tensor(
             patient["clinical"], dtype=torch.float32
-        )  # (num_visits, num_features)
-        clinical_tensor[:num_visits] = clinical_values
+        )
 
-        # Diagnosis: pad with 0 (CN label — will be masked out)
         diagnosis_tensor = torch.zeros(self.max_visits, dtype=torch.long)
         diagnosis_tensor[:num_visits] = torch.tensor(
             patient["diagnosis"], dtype=torch.long
         )
 
-        # Mask: True for real visits with valid MRI, False for padding / missing MRI
         mask = torch.zeros(self.max_visits, dtype=torch.bool)
         for i in range(num_visits):
             mask[i] = mri_valid[i]
 
-        # Progression label
         progression = torch.tensor(patient["progression"], dtype=torch.long)
 
         return {
@@ -312,36 +307,8 @@ class AlzheimerDataset(Dataset):
         }
 
 
-# =========================================================================
-# Collate function
-# =========================================================================
-
-
 def alzheimer_collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
-    """Custom collate function for :class:`AlzheimerDataset`.
-
-    Stacks variable-length patient sequences that have *already been padded*
-    to ``max_visits`` by the dataset.  Non-tensor fields (``patient_id``,
-    ``num_visits``) are collected into plain lists.
-
-    Parameters
-    ----------
-    batch : list[dict]
-        A list of sample dicts returned by :meth:`AlzheimerDataset.__getitem__`.
-
-    Returns
-    -------
-    dict
-        Batched tensors with an added leading batch dimension:
-
-        * ``mri``          – ``(B, max_visits, 1, H, W, D)``
-        * ``clinical``     – ``(B, max_visits, num_features)``
-        * ``diagnosis``    – ``(B, max_visits)``
-        * ``progression``  – ``(B,)``
-        * ``mask``         – ``(B, max_visits)``
-        * ``patient_id``   – list[str] of length B
-        * ``num_visits``   – list[int] of length B
-    """
+    """Custom collate function for :class:`AlzheimerDataset`."""
     return {
         "mri": torch.stack([s["mri"] for s in batch], dim=0),
         "clinical": torch.stack([s["clinical"] for s in batch], dim=0),

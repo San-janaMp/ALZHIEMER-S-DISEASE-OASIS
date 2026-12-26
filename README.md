@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Explainable Cross-Attention Transformer for Longitudinal Alzheimer's Disease Prediction
 
 An explainable multimodal deep learning system that combines **3D brain MRI** and **clinical data** to predict Alzheimer's Disease diagnosis and MCI-to-AD progression risk using longitudinal patient records.
@@ -52,3 +53,7 @@ This project uses ADNI data obtained through IDA LONI. All participant-level dat
 ## License
 
 Academic use only. ADNI data usage subject to ADNI Data Use Agreement.
+=======
+# ALZHIEMER-S-DISEASE-OASIS
+An explainable AI-based system for early detection and risk prediction of Alzheimer’s disease using multimodal MRI and clinical data.
+>>>>>>> 84bda2e1f02d4dc5f58eba5e0925e484ba759c1f

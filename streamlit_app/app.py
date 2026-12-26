@@ -25,20 +25,30 @@ st.set_page_config(
 )
 
 PAGES = {
-    "📊 Overview": "streamlit_app.pages.overview",
-    "📁 Upload Data": "streamlit_app.pages.upload_data",
-    "📈 Patient Progression": "streamlit_app.pages.patient_progression",
-    "⚠️ Risk Prediction": "streamlit_app.pages.risk_prediction",
-    "📉 Performance": "streamlit_app.pages.performance",
+    "Overview": ("📊", "streamlit_app.pages.overview"),
+    "Upload Data": ("📁", "streamlit_app.pages.upload_data"),
+    "Patient Progression": ("📈", "streamlit_app.pages.patient_progression"),
+    "Risk Prediction": ("⚠️", "streamlit_app.pages.risk_prediction"),
+    "Performance": ("📉", "streamlit_app.pages.performance"),
 }
 
 
-def render_sidebar() -> str:
+def _make_runner(module_path: str):
+    def run_page() -> None:
+        module = __import__(module_path, fromlist=["render"])
+        module.render()
+
+    return run_page
+
+
+def render_sidebar(page_objects) -> None:
     """Render navigation, disclaimers, and privacy notice in the sidebar."""
     st.sidebar.title("🧠 AD Prediction")
     st.sidebar.divider()
 
-    selected_page = st.sidebar.radio("Navigate", list(PAGES.keys()), index=0)
+    st.sidebar.markdown("Navigate")
+    for title, (icon, _) in PAGES.items():
+        st.sidebar.page_link(page_objects[title], label=title, icon=icon)
 
     st.sidebar.divider()
     st.sidebar.warning(
@@ -49,16 +59,24 @@ def render_sidebar() -> str:
     )
     st.sidebar.divider()
     st.sidebar.caption("Local execution only — no data leaves this machine.")
-    return selected_page
 
 
 def main() -> None:
     """Bootstrap navigation and delegate rendering to the active page."""
-    selected_page = render_sidebar()
-    module_name = PAGES[selected_page]
+    page_objects = {
+        title: st.Page(
+            _make_runner(module_path),
+            title=title,
+            icon=icon,
+            url_path=module_path.rsplit(".", 1)[-1],
+            default=(title == "Overview"),
+        )
+        for title, (icon, module_path) in PAGES.items()
+    }
+    current_page = st.navigation(list(page_objects.values()), position="hidden")
 
-    module = __import__(module_name, fromlist=["render"])
-    module.render()
+    render_sidebar(page_objects)
+    current_page.run()
 
 
 if __name__ == "__main__":
